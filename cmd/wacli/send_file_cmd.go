@@ -22,6 +22,8 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
 	var replyTo string
 	var replyToSender string
 	var ptt bool
+	maxSizeMB := int64(maxSendFileSize / (1024 * 1024))
+	var voice voiceNoteFlags
 	postSendWait := postSendRetryReceiptWait
 
 	cmd := &cobra.Command{
@@ -32,6 +34,15 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
 				return fmt.Errorf("--to and --file are required")
 			}
 			mediaAs, err := validateSendFileMediaOptions(mediaAs, ptt)
+			if err != nil {
+				return err
+			}
+			maxSize, err := sendFileMaxSizeFromMB(maxSizeMB)
+			if err != nil {
+				return err
+			}
+			seconds, waveform := voice.given(cmd)
+			voiceMeta, err := parseVoiceNoteMetadata(seconds, waveform, ptt)
 			if err != nil {
 				return err
 			}
@@ -52,7 +63,7 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
 					delegateFile = abs
 				}
 				resp, delegated, delegateErr := tryDelegateSend(ctx, flags, err, sendDelegateRequest{
-					Kind:           "file",
+					Kind:           voiceDelegateKind("file", seconds, waveform),
 					To:             to,
 					Pick:           pick,
 					File:           delegateFile,
@@ -63,6 +74,9 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
 					ReplyTo:        replyTo,
 					ReplyToSender:  replyToSender,
 					PTT:            ptt,
+					MaxSizeBytes:   maxSize,
+					Seconds:        seconds,
+					Waveform:       waveform,
 					PostSendWaitMS: durationMillis(postSendWait),
 				})
 				if delegated {
@@ -91,7 +105,7 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
 				return err
 			}
 
-			res, err := runSendOperation(ctx, reconnectForSend(a), func(ctx context.Context) (sendFileOutcome, error) {
+			res, err := runFileSendOperation(ctx, reconnectForSend(a), filePath, func(ctx context.Context) (sendFileOutcome, error) {
 				return sendFile(ctx, a, toJID, filePath, sendFileOptions{
 					filename:      filename,
 					caption:       caption,
@@ -100,11 +114,14 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
 					replyTo:       replyTo,
 					replyToSender: replyToSender,
 					ptt:           ptt,
+					maxSize:       maxSize,
+					voice:         voiceMeta,
 				})
 			})
 			if err != nil {
 				return err
 			}
+			warnVoiceNoteMetadata(os.Stderr, res.voiceWarning)
 			warnSendStoreFailure(os.Stderr, res.id, res.storeWarning)
 
 			waitForPostSendRetryReceipts(ctx, postSendWait)
@@ -132,6 +149,42 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
 	cmd.Flags().StringVar(&replyTo, "reply-to", "", "message ID to quote/reply to")
 	cmd.Flags().StringVar(&replyToSender, "reply-to-sender", "", "sender JID of the quoted message (required for unsynced group replies)")
 	cmd.Flags().BoolVar(&ptt, "ptt", false, "send OGG/Opus audio as a WhatsApp voice note")
+	cmd.Flags().Int64Var(&maxSizeMB, "max-size-mb", maxSizeMB, "largest file to send, in MiB; the file is read into memory (max 2048, WhatsApp's document limit)")
+	voice.register(cmd)
 	cmd.Flags().DurationVar(&postSendWait, "post-send-wait", postSendRetryReceiptWait, "keep the connection alive after send so retry receipts can be handled (0 disables)")
 	return cmd
+}
+
+// voiceNoteFlags are a voice note's length and waveform as the caller measured
+// them, so wacli need not probe the file with ffprobe and ffmpeg.
+type voiceNoteFlags struct {
+	seconds  int64
+	waveform []int
+}
+
+func (f *voiceNoteFlags) register(cmd *cobra.Command) {
+	cmd.Flags().Int64Var(&f.seconds, "seconds", 0, "voice note length in whole seconds, as measured by the caller (skips ffprobe)")
+	cmd.Flags().IntSliceVar(&f.waveform, "waveform", nil, "voice note waveform: 64 comma-separated levels 0..100, as measured by the caller (skips ffmpeg)")
+}
+
+// given returns the flags the command was given, nil for one it was not.
+func (f *voiceNoteFlags) given(cmd *cobra.Command) (*int64, []int) {
+	var seconds *int64
+	if cmd.Flags().Changed("seconds") {
+		seconds = &f.seconds
+	}
+	var waveform []int
+	if cmd.Flags().Changed("waveform") {
+		waveform = append([]int{}, f.waveform...)
+	}
+	return seconds, waveform
+}
+
+const voiceMetadataKind = "voice_metadata"
+
+func voiceDelegateKind(kind string, seconds *int64, waveform []int) string {
+	if seconds != nil || waveform != nil {
+		return voiceMetadataKind
+	}
+	return kind
 }

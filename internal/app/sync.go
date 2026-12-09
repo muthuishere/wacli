@@ -403,10 +403,49 @@ func (a *App) upsertMessageChat(pm wa.ParsedMessage, name string) error {
 	return a.db.UpsertChatMetadata(jid, chatKind(pm.Chat), name)
 }
 
+// chatPushName is the push name that may name pm's chat. On a message this
+// account sent it is the account's own, which says nothing about the chat.
+func chatPushName(pm wa.ParsedMessage) string {
+	if pm.FromMe {
+		return ""
+	}
+	return pm.PushName
+}
+
+// keepStoredChatName stops a message this account sent from replacing the name
+// stored for its chat with the bare JID that stands in when nothing names the
+// chat. The stored name is kept whatever it is: chats.name does not record where
+// a name came from, so a name equal to the account's push name may be a real
+// one, such as a group named like the account.
+func (a *App) keepStoredChatName(pm wa.ParsedMessage, name string) string {
+	if !pm.FromMe || name != pm.Chat.String() {
+		return name
+	}
+	chat, err := a.db.GetChat(canonicalJIDString(pm.Chat))
+	if err != nil {
+		return name
+	}
+	if stored := strings.TrimSpace(chat.Name); stored != "" {
+		return stored
+	}
+	return name
+}
+
 type messageStoreOptions struct {
 	archiveIncoming          bool
 	archiveObservedMS        int64
 	archiveSettingObservedMS int64
+	// Historical imports are not evidence of a new read action.
+	skipOwnReadMark bool
+}
+
+// ownMessageIsReply reports whether pm, sent by this account, answers the chat.
+// Reactions, edits, deletions, poll votes, calls and contentless protocol rows
+// do not: they say nothing about having read the conversation.
+func ownMessageIsReply(pm wa.ParsedMessage) bool {
+	return pm.FromMe && pm.HasContent() && !pm.Edited && !pm.Revoked &&
+		strings.TrimSpace(pm.ReactionToID) == "" && strings.TrimSpace(pm.ReactionEmoji) == "" &&
+		pm.PollVote == nil && pm.PollAdd == nil && pm.Call == nil
 }
 
 func (a *App) storeParsedMessage(ctx context.Context, pm wa.ParsedMessage, options messageStoreOptions) error {
@@ -420,7 +459,7 @@ func (a *App) storeParsedMessage(ctx context.Context, pm wa.ParsedMessage, optio
 			return err
 		}
 	} else {
-		chatName = a.wa.ResolveChatName(ctx, pm.Chat, pm.PushName)
+		chatName = a.keepStoredChatName(pm, a.wa.ResolveChatName(ctx, pm.Chat, chatPushName(pm)))
 		if pm.Chat != types.StatusBroadcastJID {
 			if err := a.upsertMessageChat(pm, chatName); err != nil {
 				return err
@@ -541,6 +580,7 @@ func (a *App) storeParsedMessage(ctx context.Context, pm wa.ParsedMessage, optio
 		FileLength:               fileLen,
 		Edited:                   pm.Edited,
 		Revoked:                  pm.Revoked,
+		SkipOwnReadMark:          options.skipOwnReadMark || !ownMessageIsReply(pm),
 	}); err != nil {
 		return err
 	}

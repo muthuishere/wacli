@@ -1,6 +1,7 @@
 package wa
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	"go.mau.fi/whatsmeow/types/richresponse"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
@@ -150,8 +152,20 @@ func ParseHistoryMessage(chatJID string, hist *waProto.WebMessageInfo) ParsedMes
 	}
 	pm.SenderJID = sender
 
-	if hist.GetMessage() != nil {
-		markUnhandledPayload(extractWAProto(hist.GetMessage(), &pm), &pm)
+	if raw := hist.GetMessage(); raw != nil {
+		// whatsmeow unwraps live events before dispatch but not history
+		// messages, so content inside ephemeral, view-once or
+		// document-with-caption envelopes would otherwise be stored as
+		// "(message)". Apply the same unwrapping, then carry over what the
+		// envelopes said about the message.
+		evt := (&events.Message{RawMessage: raw}).UnwrapRaw()
+		if evt.Info.DeviceSentMeta != nil {
+			applyDeviceSentDestination(evt.Info.DeviceSentMeta.DestinationJID, &pm)
+		}
+		if evt.IsEdit {
+			pm.Edited = true
+		}
+		markUnhandledPayload(extractWAProto(evt.Message, &pm), &pm)
 	}
 	return pm
 }
@@ -186,6 +200,14 @@ func markUnhandledPayload(m *waProto.Message, pm *ParsedMessage) {
 		switch fd.Name() {
 		case "messageContextInfo":
 			return true
+		case "protocolMessage":
+			// The type is what tells an internal control (key share, peer data
+			// operation, history notification) from a mutation the parser missed;
+			// the bare field name reported them all alike (#546).
+			if protocol := m.GetProtocolMessage(); protocol != nil && protocol.Type != nil {
+				names = append(names, "protocolMessage:"+protocol.GetType().String())
+				return true
+			}
 		}
 		names = append(names, string(fd.Name()))
 		return true
@@ -249,6 +271,7 @@ func extractWAProto(m *waProto.Message, pm *ParsedMessage) *waProto.Message {
 	extractLocation(m, pm)
 	extractContactText(m, pm)
 	extractBusinessText(m, pm)
+	extractBusinessHeaderMedia(m, pm)
 	extractPoll(m, pm)
 	extractPollAddOption(m, pm)
 	extractPollUpdate(m, pm)
@@ -460,9 +483,40 @@ func extractPlainText(m *waProto.Message, pm *ParsedMessage) {
 		pm.Text = m.GetConversation()
 	case m.GetExtendedTextMessage() != nil:
 		pm.Text = m.GetExtendedTextMessage().GetText()
+	case m.GetRichResponseMessage() != nil:
+		pm.Text = richResponseText(m.GetRichResponseMessage())
 	case m.GetGroupInviteMessage() != nil:
 		pm.Text = groupInviteText(m.GetGroupInviteMessage())
 	}
+}
+
+func richResponseText(message *waE2E.AIRichResponseMessage) string {
+	var lines []string
+	var response richresponse.RichResponse
+	if data := message.GetUnifiedResponse().GetData(); len(data) != 0 && json.Unmarshal(data, &response) == nil {
+		for _, section := range response.Sections {
+			if section.Model == nil {
+				continue
+			}
+			for _, primitive := range section.Model.GetPrimitives() {
+				switch primitive.(type) {
+				case nil, *richresponse.GenAIBotThinkingStatusPrimitive, *richresponse.GenAIMetadataTextPrimitive:
+					continue
+				}
+				if text := strings.TrimSpace(primitive.String()); text != "" {
+					lines = append(lines, text)
+				}
+			}
+		}
+	}
+	if len(lines) == 0 {
+		for _, part := range message.GetSubmessages() {
+			if text := strings.TrimSpace(part.GetMessageText()); text != "" {
+				lines = append(lines, text)
+			}
+		}
+	}
+	return strings.Join(lines, "\n\n")
 }
 
 func clone(b []byte) []byte {

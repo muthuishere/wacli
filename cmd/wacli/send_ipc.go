@@ -15,6 +15,7 @@ import (
 	"github.com/openclaw/wacli/internal/delegate"
 	"github.com/openclaw/wacli/internal/lock"
 	"github.com/openclaw/wacli/internal/out"
+	"github.com/openclaw/wacli/internal/store"
 	"github.com/openclaw/wacli/internal/wa"
 	"go.mau.fi/whatsmeow/types"
 )
@@ -33,9 +34,14 @@ var errSendDelegateUnavailable = errors.New("send delegate unavailable")
 type sendDelegateRequest struct {
 	Version              int      `json:"version"`
 	Kind                 string   `json:"kind"`
+	JID                  string   `json:"jid,omitempty"`
+	Preview              bool     `json:"preview,omitempty"`
+	ExistingID           string   `json:"existing_id,omitempty"`
 	To                   string   `json:"to,omitempty"`
 	Pick                 int      `json:"pick,omitempty"`
 	Message              string   `json:"message,omitempty"`
+	StatusBackground     string   `json:"status_background_color,omitempty"`
+	StatusFont           *int32   `json:"status_font,omitempty"`
 	Mentions             []string `json:"mentions,omitempty"`
 	ReplyTo              string   `json:"reply_to,omitempty"`
 	ReplyToSender        string   `json:"reply_to_sender,omitempty"`
@@ -50,6 +56,7 @@ type sendDelegateRequest struct {
 	MIME                 string   `json:"mime,omitempty"`
 	As                   string   `json:"as,omitempty"`
 	PTT                  bool     `json:"ptt,omitempty"`
+	MaxSizeBytes         int64    `json:"max_size_bytes,omitempty"`
 	ID                   string   `json:"id,omitempty"`
 	Reaction             string   `json:"reaction,omitempty"`
 	Sender               string   `json:"sender,omitempty"`
@@ -60,6 +67,7 @@ type sendDelegateRequest struct {
 	Latitude             float64  `json:"latitude,omitempty"`
 	Longitude            float64  `json:"longitude,omitempty"`
 	Name                 string   `json:"name,omitempty"`
+	VCard                string   `json:"vcard,omitempty"`
 	Question             string   `json:"question,omitempty"`
 	Options              []string `json:"options,omitempty"`
 	Selectable           int      `json:"selectable,omitempty"`
@@ -75,15 +83,29 @@ type sendDelegateRequest struct {
 	Phonebook            bool     `json:"phonebook,omitempty"`
 	ChatStateAction      string   `json:"chat_state_action,omitempty"`
 	MuteDurationMS       int64    `json:"mute_duration_ms,omitempty"`
+	Users                []string `json:"users,omitempty"`
+	GroupAnnounceOnly    bool     `json:"group_announce_only,omitempty"`
+	GroupLocked          bool     `json:"group_locked,omitempty"`
+	GroupJoinApproval    bool     `json:"group_join_approval,omitempty"`
+	GroupCommunity       bool     `json:"group_community,omitempty"`
+	GroupLinkedParent    string   `json:"group_linked_parent,omitempty"`
+	GroupResetInvite     bool     `json:"group_reset_invite,omitempty"`
 	PostSendWaitMS       int64    `json:"post_send_wait_ms,omitempty"`
 	TimeoutMS            int64    `json:"timeout_ms,omitempty"`
 	DeadlineUnixMS       int64    `json:"deadline_unix_ms,omitempty"`
 	RetryOnPhone         bool     `json:"retry_on_phone,omitempty"`
+	// Seconds and Waveform are a voice note's length and its 64 levels
+	// (0..100) as the caller measured them. Each one given is used as is and
+	// spares the daemon its ffprobe or ffmpeg run; each one left out is probed.
+	Seconds  *int64 `json:"seconds,omitempty"`
+	Waveform []int  `json:"waveform,omitempty"`
 }
 
 type sendDelegateResponse struct {
 	OK             bool                 `json:"ok"`
 	Error          string               `json:"error,omitempty"`
+	ErrorCode      string               `json:"error_code,omitempty"`
+	ProfilePicture *profilePictureInfo  `json:"profile_picture,omitempty"`
 	Sent           bool                 `json:"sent,omitempty"`
 	To             string               `json:"to,omitempty"`
 	ID             string               `json:"id,omitempty"`
@@ -97,6 +119,7 @@ type sendDelegateResponse struct {
 	StoreWarning   string               `json:"store_warning,omitempty"`
 	PreviewWarning string               `json:"preview_warning,omitempty"`
 	ThumbWarning   string               `json:"thumbnail_warning,omitempty"`
+	VoiceWarning   string               `json:"voice_warning,omitempty"`
 	Chat           string               `json:"chat,omitempty"`
 	Action         string               `json:"action,omitempty"`
 	Receipts       *int                 `json:"receipts,omitempty"`
@@ -105,6 +128,8 @@ type sendDelegateResponse struct {
 	Contact        *contactSaveResult   `json:"contact,omitempty"`
 	Presence       *app.PresenceState   `json:"presence,omitempty"`
 	Media          *mediaDownloadResult `json:"media,omitempty"`
+	Group          *types.GroupInfo     `json:"group,omitempty"`
+	Link           string               `json:"link,omitempty"`
 }
 
 type sendDelegateExecutor func(context.Context, sendDelegateRequest) (sendDelegateResponse, error)
@@ -123,12 +148,11 @@ func delegateSend(ctx context.Context, flags *rootFlags, req sendDelegateRequest
 	defer conn.Close()
 
 	deadline := time.Now().Add(commandTimeout(flags))
+	// Lock waits and validation have already consumed part of the caller's budget.
+	if parentDeadline, ok := ctx.Deadline(); ok && parentDeadline.Before(deadline) {
+		deadline = parentDeadline
+	}
 	if req.Kind == mediaDownloadKind {
-		// Cache inspection and lock waits already consumed this command's
-		// budget. Never grant recovery a new full timeout after those stages.
-		if parentDeadline, ok := ctx.Deadline(); ok && parentDeadline.Before(deadline) {
-			deadline = parentDeadline
-		}
 		// DialContext alone does not cancel an established socket. Closing it
 		// wakes a blocked read and tells the owner to cancel this media request.
 		stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
@@ -300,7 +324,7 @@ func handleSendDelegateConn(ctx context.Context, conn net.Conn, execute sendDele
 		writeDelegateResult(conn, requestCtx, req, resp, err)
 		return
 	}
-	if req.Kind == presenceSubscribeKind {
+	if req.Kind == presenceSubscribeKind || req.Kind == profilePictureInfoKind {
 		// Watching presence puts nothing in a chat, and it may wait for an
 		// answer: it neither queues behind sends nor takes a paced send slot,
 		// but it keeps the same budget.
@@ -377,15 +401,23 @@ func executeDelegatedSend(parent context.Context, a *app.App, req sendDelegateRe
 	defer cancel()
 
 	switch req.Kind {
+	case profilePictureInfoKind:
+		return executeProfilePictureInfo(ctx, a.WA(), req), nil
+	case sendStatusKind:
+		return executeDelegatedStatus(ctx, a, req)
 	case mediaDownloadKind:
 		if req.To == "" || req.ID == "" {
 			return sendDelegateResponse{}, fmt.Errorf("exact media chat and message ID are required")
 		}
-		result, err := executeExactMediaDownload(ctx, a, req.To, req.ID, req.RetryOnPhone)
+		maxSize, err := resolveMediaDownloadMaxSize(req.MaxSizeBytes)
+		if err != nil {
+			return sendDelegateResponse{}, err
+		}
+		result, err := executeExactMediaDownload(ctx, a, req.To, req.ID, req.RetryOnPhone, maxSize)
 		return sendDelegateResponse{OK: err == nil, Media: result}, err
 	case "text":
 		return executeDelegatedText(ctx, a, req)
-	case "file", "voice":
+	case "file", "voice", voiceMetadataKind:
 		return executeDelegatedFile(ctx, a, req)
 	case "sticker":
 		return executeDelegatedSticker(ctx, a, req)
@@ -393,6 +425,8 @@ func executeDelegatedSend(parent context.Context, a *app.App, req sendDelegateRe
 		return executeDelegatedReact(ctx, a, req)
 	case "location":
 		return executeDelegatedLocation(ctx, a, req)
+	case "contact":
+		return executeDelegatedContact(ctx, a, req)
 	case "poll":
 		return executeDelegatedPoll(ctx, a, req)
 	case "poll_vote":
@@ -403,7 +437,7 @@ func executeDelegatedSend(parent context.Context, a *app.App, req sendDelegateRe
 		return executeDelegatedPresence(ctx, a, req)
 	case presenceSubscribeKind:
 		return executeDelegatedPresenceSubscribe(ctx, a, req)
-	case "edit":
+	case "edit", editMentionsKind:
 		return executeDelegatedEdit(ctx, a, req)
 	case markReadKind:
 		return executeDelegatedMarkRead(ctx, a, req)
@@ -420,6 +454,13 @@ func executeDelegatedSend(parent context.Context, a *app.App, req sendDelegateRe
 		return executeDelegatedChatState(ctx, a, req)
 	case contactsSaveKind:
 		return executeDelegatedContactsSave(ctx, a, req)
+	case groupCreateKind:
+		// Group operations share the serialized send queue and its pacing:
+		// they are wire requests like sends, and the caller's deadline still
+		// bounds the wait (#551).
+		return executeDelegatedGroupCreate(ctx, a.WA(), a.DB(), req)
+	case groupInviteLinkKind:
+		return executeDelegatedGroupInviteLink(ctx, a.WA(), req)
 	default:
 		return sendDelegateResponse{}, fmt.Errorf("unsupported send kind %q", req.Kind)
 	}
@@ -553,6 +594,10 @@ func executeDelegatedPresenceSubscribe(ctx context.Context, a delegatedPresenceW
 }
 
 func executeDelegatedEdit(ctx context.Context, a *app.App, req sendDelegateRequest) (sendDelegateResponse, error) {
+	mentionedJIDs, err := parseMentionedJIDs(req.Mentions)
+	if err != nil {
+		return sendDelegateResponse{}, err
+	}
 	msg, chatJID, err := loadMessageMutationTarget(ctx, a, req.To, req.ID)
 	if err != nil {
 		return sendDelegateResponse{}, err
@@ -564,7 +609,7 @@ func executeDelegatedEdit(ctx context.Context, a *app.App, req sendDelegateReque
 		return sendDelegateResponse{}, err
 	}
 	sentID, err := runSendOperation(ctx, reconnectForSend(a), func(ctx context.Context) (types.MessageID, error) {
-		return a.WA().EditMessage(ctx, chatJID, types.MessageID(msg.MsgID), req.Message)
+		return a.WA().EditMessage(ctx, chatJID, types.MessageID(msg.MsgID), req.Message, mentionedJIDs)
 	})
 	if err != nil {
 		return sendDelegateResponse{}, err
@@ -616,8 +661,50 @@ func executeDelegatedText(ctx context.Context, a *app.App, req sendDelegateReque
 	return resp, nil
 }
 
-func executeDelegatedFile(ctx context.Context, a *app.App, req sendDelegateRequest) (sendDelegateResponse, error) {
-	mediaAs, err := validateSendFileMediaOptions(req.As, req.PTT || req.Kind == "voice")
+// delegatedSendFileOptions reads a file or voice request into sendFile's
+// options, refusing a malformed one before anything is resolved or uploaded.
+func delegatedSendFileOptions(req sendDelegateRequest) (sendFileOptions, error) {
+	maxSize, err := resolveSendFileMaxSize(req.MaxSizeBytes)
+	if err != nil {
+		return sendFileOptions{}, err
+	}
+	ptt := req.PTT || req.Kind == "voice" || req.Kind == voiceMetadataKind
+	mediaAs, err := validateSendFileMediaOptions(req.As, ptt)
+	if err != nil {
+		return sendFileOptions{}, err
+	}
+	voice, err := parseVoiceNoteMetadata(req.Seconds, req.Waveform, ptt)
+	if err != nil {
+		return sendFileOptions{}, err
+	}
+	if (req.Seconds != nil || req.Waveform != nil) && req.Kind != voiceMetadataKind {
+		return sendFileOptions{}, fmt.Errorf("voice metadata requires the %q request kind; restart sync after upgrading", voiceMetadataKind)
+	}
+	return sendFileOptions{
+		filename:      req.Filename,
+		caption:       req.Caption,
+		mimeOverride:  req.MIME,
+		mediaAs:       mediaAs,
+		replyTo:       req.ReplyTo,
+		replyToSender: req.ReplyToSender,
+		ptt:           ptt,
+		maxSize:       maxSize,
+		voice:         voice,
+	}, nil
+}
+
+// delegatedFileApp is what a delegated file or voice send needs of the sync
+// process's app.
+type delegatedFileApp interface {
+	DB() *store.DB
+	WA() app.WAClient
+	StoreDir() string
+	Events() *out.EventWriter
+	Connect(context.Context, bool, func(string)) error
+}
+
+func executeDelegatedFile(ctx context.Context, a delegatedFileApp, req sendDelegateRequest) (sendDelegateResponse, error) {
+	opts, err := delegatedSendFileOptions(req)
 	if err != nil {
 		return sendDelegateResponse{}, err
 	}
@@ -629,20 +716,12 @@ func executeDelegatedFile(ctx context.Context, a *app.App, req sendDelegateReque
 	if err := warnRapidSendIfNeeded(a.StoreDir(), time.Now().UTC(), os.Stderr); err != nil {
 		return sendDelegateResponse{}, err
 	}
-	res, err := runSendOperation(ctx, reconnectForSend(a), func(ctx context.Context) (sendDelegateResponse, error) {
-		outcome, err := sendFile(ctx, a, toJID, req.File, sendFileOptions{
-			filename:      req.Filename,
-			caption:       req.Caption,
-			mimeOverride:  req.MIME,
-			mediaAs:       mediaAs,
-			replyTo:       req.ReplyTo,
-			replyToSender: req.ReplyToSender,
-			ptt:           req.PTT || req.Kind == "voice",
-		})
+	res, err := runFileSendOperation(ctx, reconnectForSend(a), req.File, func(ctx context.Context) (sendDelegateResponse, error) {
+		outcome, err := sendFile(ctx, a, toJID, req.File, opts)
 		if err != nil {
 			return sendDelegateResponse{}, err
 		}
-		resp := sendDelegateResponse{OK: true, Sent: true, To: toJID.String(), ID: outcome.id, File: outcome.meta}
+		resp := sendDelegateResponse{OK: true, Sent: true, To: toJID.String(), ID: outcome.id, File: outcome.meta, VoiceWarning: outcome.voiceWarning}
 		if outcome.storeWarning != nil {
 			resp.StoreWarning = outcome.storeWarning.Error()
 		}
@@ -651,6 +730,9 @@ func executeDelegatedFile(ctx context.Context, a *app.App, req sendDelegateReque
 	if err != nil {
 		return sendDelegateResponse{}, err
 	}
+	// The sync process says it too, since a socket client may not, without
+	// breaking its NDJSON event stream.
+	warnDelegatedVoiceNoteMetadata(a.Events(), os.Stderr, res.VoiceWarning)
 	waitForPostSendRetryReceipts(ctx, millisDuration(req.PostSendWaitMS, 0))
 	return res, nil
 }
@@ -713,6 +795,7 @@ func executeDelegatedReact(ctx context.Context, a *app.App, req sendDelegateRequ
 func writeDelegatedSendOutput(flags *rootFlags, kind string, resp sendDelegateResponse) error {
 	warnLinkPreviewSkipped(os.Stderr, resp.PreviewWarning)
 	warnLinkPreviewThumbnail(os.Stderr, resp.ThumbWarning)
+	warnVoiceNoteMetadata(os.Stderr, resp.VoiceWarning)
 	warnSendStoreFailureMsg(os.Stderr, resp.ID, resp.StoreWarning)
 	if flags.asJSON {
 		body := map[string]any{"sent": resp.Sent, "to": resp.To, "id": resp.ID}
@@ -747,6 +830,8 @@ func writeDelegatedSendOutput(flags *rootFlags, kind string, resp sendDelegateRe
 		fmt.Fprintf(os.Stdout, "Sent sticker to %s (id %s)\n", resp.To, resp.ID)
 	case "location":
 		fmt.Fprintf(os.Stdout, "Sent location to %s (id %s)\n", resp.To, resp.ID)
+	case "contact":
+		fmt.Fprintf(os.Stdout, "Sent contact to %s (id %s)\n", resp.To, resp.ID)
 	case "voice":
 		fmt.Fprintf(os.Stdout, "Sent voice note to %s (id %s)\n", resp.To, resp.ID)
 	case "react":
@@ -771,7 +856,7 @@ func writeDelegatedSendOutput(flags *rootFlags, kind string, resp sendDelegateRe
 	return nil
 }
 
-func warmupDelegatedRecipient(ctx context.Context, a *app.App, jid types.JID) types.JID {
+func warmupDelegatedRecipient(ctx context.Context, a interface{ WA() app.WAClient }, jid types.JID) types.JID {
 	return warmupRecipient(ctx, a.WA(), jid, os.Stderr)
 }
 

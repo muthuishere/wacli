@@ -55,6 +55,7 @@ type syncPresence struct {
 func (a *App) addSyncEventHandler(ctx context.Context, opts SyncOptions, messagesStored, lastEvent *atomic.Int64, disconnected chan<- struct{}, loggedOut chan<- struct{}, staleReconnect chan<- staleReconnectRequest, enqueueMedia func(string, string), enqueueWebhook func(syncWebhookEvent), limits *syncStorageLimits, ps *syncPresence, mediaQ *mediaQueue) (uint32, *sync.Map) {
 	var panicCount atomic.Int64
 	var appStateRecoveries sync.Map
+	var unattributedReceiptsReported atomic.Bool
 	if enqueueWebhook == nil {
 		enqueueWebhook = func(syncWebhookEvent) {}
 	}
@@ -134,8 +135,12 @@ func (a *App) addSyncEventHandler(ctx context.Context, opts SyncOptions, message
 		case *events.Receipt:
 			lastEvent.Store(nowUTC().UnixNano())
 			a.handleReceiptPersistenceEvent(ctx, v)
-			if err := a.handleOutgoingReceiptEvent(ctx, v); err != nil && limits != nil {
+			unattributed, err := a.handleOutgoingReceiptEvent(ctx, v)
+			if err != nil && limits != nil {
 				limits.persistenceFailed.Store(true)
+			}
+			if unattributed {
+				a.reportUnattributedReceipts(&unattributedReceiptsReported)
 			}
 			if opts.WebhookEvents.Enabled(SyncWebhookEventReceipt) {
 				if job, ok := newSyncWebhookReceiptEvent(v); ok {
@@ -519,7 +524,7 @@ func (a *App) handleLiveCallEvent(ctx context.Context, evt any) error {
 	self := a.linkedLiveCallIdentity()
 	var alternateSelf []types.JID
 	if _, ok := evt.(*events.AppState); ok {
-		identities := a.linkedCallIdentities()
+		identities := a.linkedIdentities()
 		if len(identities) > 0 {
 			self = identities[0]
 			alternateSelf = identities[1:]
@@ -555,7 +560,7 @@ func (a *App) handleLiveCallEvent(ctx context.Context, evt any) error {
 	return nil
 }
 
-func (a *App) linkedCallIdentities() []types.JID {
+func (a *App) linkedIdentities() []types.JID {
 	identities := make([]types.JID, 0, 2)
 	if linked := strings.TrimSpace(a.wa.LinkedLID()); linked != "" {
 		if jid, err := types.ParseJID(linked); err == nil {
@@ -790,7 +795,7 @@ func (a *App) handleHistorySync(ctx context.Context, opts SyncOptions, v *events
 				pm = normalized
 				pollEvt = evt
 			}
-			if pm.ReactionToID != "" && pm.ReactionEmoji == "" && m.Message.GetMessage().GetEncReactionMessage() != nil {
+			if pm.ReactionToID != "" && pm.ReactionEmoji == "" && unwrapped.Message.GetEncReactionMessage() != nil {
 				evt, err := a.wa.ParseWebMessage(pm.Chat, m.Message)
 				if err != nil {
 					a.emitWarning(
@@ -804,7 +809,7 @@ func (a *App) handleHistorySync(ctx context.Context, opts SyncOptions, v *events
 			}
 			storedPM := pm
 			storedPM.UnhandledPayload = ""
-			if err := a.storeParsedMessageForSync(ctx, storedPM, messageStoreOptions{}, limits...); err == nil {
+			if err := a.storeParsedMessageForSync(ctx, storedPM, messageStoreOptions{skipOwnReadMark: true}, limits...); err == nil {
 				unhandledWarnings.observe(a, pm)
 				a.emitSyncProgress(messagesStored.Add(1))
 				if pm.Poll != nil || pm.PollAdd != nil || pm.PollVote != nil {
@@ -833,7 +838,7 @@ func (a *App) storeHistoryCallLogRecords(ctx context.Context, v *events.HistoryS
 	if v == nil || v.Data == nil {
 		return
 	}
-	identities := a.linkedCallIdentities()
+	identities := a.linkedIdentities()
 	self := types.JID{}
 	var alternateSelf []types.JID
 	if len(identities) > 0 {

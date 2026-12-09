@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
+	"unicode"
 
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -46,41 +48,98 @@ func (a *App) chatWithOurself(chat types.JID) bool {
 
 // handleOutgoingReceiptEvent records how far a message of ours has reached,
 // one row per recipient, so a group where one member has read is not mistaken
-// for one where everybody has.
-func (a *App) handleOutgoingReceiptEvent(ctx context.Context, evt *events.Receipt) error {
-	if evt == nil || evt.Chat.IsEmpty() || len(evt.MessageIDs) == 0 {
-		return nil
+// for one where everybody has. It reports whether the receipt also carried
+// entries that name no message; those are skipped, since nothing says which
+// message they are about.
+func (a *App) handleOutgoingReceiptEvent(ctx context.Context, evt *events.Receipt) (unattributed bool, err error) {
+	if evt == nil {
+		return false, nil
 	}
 	// A receipt we sent ourselves usually reports what we read on another
 	// device, which says nothing about our own messages. In our own chat it is
 	// the only report there is: the recipient is another of our devices.
 	if evt.IsFromMe && !a.chatWithOurself(evt.Chat) {
-		return nil
+		return false, nil
 	}
 	status, ok := receiptStatus(evt.Type)
 	if !ok {
-		return nil
+		return false, nil
 	}
-	chat := canonicalJIDString(a.canonicalStoreJID(ctx, evt.Chat))
+	invalid := func(reason string) error {
+		err := fmt.Errorf("invalid outgoing receipt: %s", reason)
+		a.emitWarning("message_receipt_invalid", "warning: "+err.Error()+"; skipped invalid receipt input and sync remains incomplete. Retry sync and report repeated invalid-receipt warnings.", map[string]any{"reason": reason})
+		return err
+	}
+	if !validReceiptJID(evt.Chat) {
+		return false, invalid("malformed chat JID")
+	}
+	if len(evt.MessageIDs) == 0 {
+		return false, invalid("missing message IDs")
+	}
+	chatJID := a.canonicalStoreJID(ctx, evt.Chat)
+	if !validReceiptJID(chatJID) {
+		return false, invalid("malformed canonical chat JID")
+	}
+	chat := canonicalJIDString(chatJID)
 	recipient := evt.Sender
-	if recipient.IsEmpty() {
+	if recipient == types.EmptyJID && (evt.Chat.Server == types.DefaultUserServer || evt.Chat.Server == types.HiddenUserServer) {
 		// A direct chat names no participant: the recipient is the chat itself.
 		recipient = evt.Chat
 	}
-	recipientJID := canonicalJIDString(a.canonicalStoreJID(ctx, recipient))
+	if !validReceiptJID(recipient) {
+		return false, invalid("malformed recipient JID")
+	}
+	recipient = a.canonicalStoreJID(ctx, recipient)
+	if !validReceiptJID(recipient) {
+		return false, invalid("malformed canonical recipient JID")
+	}
+	recipientJID := canonicalJIDString(recipient)
 	when := evt.Timestamp
 	if when.IsZero() {
 		when = nowUTC()
 	}
 	for _, id := range evt.MessageIDs {
+		if strings.TrimSpace(string(id)) == "" {
+			unattributed = true
+			continue
+		}
 		if err := a.db.UpsertMessageReceipt(chat, string(id), recipientJID, status, when); err != nil {
 			a.emitWarning(
 				"message_receipt_store_failed",
 				fmt.Sprintf("warning: failed to store a %s receipt for chat %s: %v", status, chat, err),
 				map[string]any{"chat_jid": chat, "status": status, "error": err.Error()},
 			)
-			return err
+			return unattributed, err
 		}
 	}
-	return nil
+	return unattributed, nil
+}
+
+// reportUnattributedReceipts warns about receipt entries that name no message,
+// at most once per sync: reported is owned by the sync that saw them. whatsmeow
+// leaves the ID blank when a grouped group receipt arrives without a message
+// key, and an active group can send thousands in one session. Nothing can be
+// stored for them, so they leave sync freshness alone.
+func (a *App) reportUnattributedReceipts(reported *atomic.Bool) {
+	if !reported.CompareAndSwap(false, true) {
+		return
+	}
+	a.emitWarning(
+		"message_receipt_unattributed",
+		"warning: skipped delivery/read receipts that name no message; those counts cannot be updated. Further occurrences in this sync are not reported.",
+		nil,
+	)
+}
+
+// Require both JID components before and after canonicalization. IsEmpty only
+// checks the server, so it also accepts a server with no recipient user.
+func validReceiptJID(jid types.JID) bool {
+	for _, part := range []string{jid.User, jid.Server} {
+		if part == "" || strings.IndexFunc(part, func(r rune) bool {
+			return unicode.IsSpace(r) || r == '@' || r == '/'
+		}) >= 0 {
+			return false
+		}
+	}
+	return true
 }

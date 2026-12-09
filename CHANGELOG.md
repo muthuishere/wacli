@@ -2,11 +2,72 @@
 
 ## Unreleased
 
-- Dependencies: refresh SQL parser and Google API/RPC modules after the 48-hour cooldown, retaining Go 1.27.0 and Node 24 minimums.
+- Messages: preserve explicit mentions in edits with `messages edit --mention`, including delegation to a running sync; older sync processes reject mention edits with an upgrade hint. Thanks @brandon-julio-t (#603, #604).
+- Accounts: support `WACLI_CONFIG` to relocate the account config independently of store overrides, preserving relative store paths. Thanks @repoles (#426).
+- Messages: extract searchable text from rich responses in live and history sync, including Meta AI replies. Thanks @ImLukeF and @greenido (#582, #591).
+- Groups: delegate creation and invite-link get/reset through a running sync, preserving caller deadlines and rejecting non-group targets. Thanks @carlosrve and @rautility (#583, #551).
+- Profile: delegate picture lookups through a running sync outside the send queue, preserving the original command timeout. Thanks @nicolasbiondic and @agents-nils (#527, #596).
+- History: add `backfill --before MSG_ID` to recover gaps preceding a stored message. Thanks @ThomasMarcelin754 (#477).
+- Send: add native contact cards from validated vCard input or name/phone fields, including delegation through a running sync. Thanks @BrOrlandi (#579, #578).
+- Messages: show quoted authors and media captions while preserving complete quotes in full output and literal audio captions. Thanks @aleixrodriala (#576).
+- Send: accept caller-provided voice-note duration and waveform, report missing probes, and reject metadata sends on older sync processes. Thanks @larskluge (#562).
+- Groups: add pictures, join-approval and member-add controls, and community group listing/linking. Thanks @muriloprataviera (#479).
+- Media: stream direct downloads with bounded memory and allow an explicit download cap up to 2 GiB, including delegated and phone-retry downloads. Thanks @GabrielRiosZ7 (#597).
 
+## 0.27.0 - 2026-12-05
+
+**Highlights:** send status broadcasts through a running sync, preserve incoming edits and message order, and keep chat names and link previews intact.
+
+- Send: delegate text and media status broadcasts to a running sync process, preserving styling and captions while keeping the original command timeout (#584).
+- Sync: apply a contact's edits to messages in a 1:1 chat instead of dropping them with `encrypted_edit_chat_mismatch`. Thanks @brandon-julio-t (#602, #601).
+- Sync: keep outgoing messages from naming chats after this account’s own push name, and preserve stored chat names when metadata is unavailable. Thanks @nicolasbiondic (#574).
+- Messages: retain the original timestamp and conversation order when an identical received message is redelivered, while preserving content-freshness checks. Thanks @nicolasbiondic (#573).
+- Chats: preserve pinned-first ordering when resolving hidden-user chats to phone-number identities. Thanks @JohanesPeterV (#605).
+- Send: read link-preview metadata from the first 1 MiB of large pages instead of discarding the preview. Thanks @DarackNanto (#592).
+- Sync: skip unattributed delivery receipts without permanently suppressing successful-sync freshness, and warn once per sync. Thanks @lnv-louis (#593).
+- Dependencies: refresh eligible WhatsApp, networking and SQL tooling modules, pnpm, GoReleaser and pinned CI actions after the 48-hour cooldown; retain Go 1.27.0 and Node 24 minimums.
+- Dependencies: refresh eligible WhatsApp and SQL tooling modules plus pnpm 12.26.0 after the 48-hour cooldown; skip recovery requests for unavailable view-once and sender-dropped messages, and retain Go 1.27.0 and Node 24 minimums and the patched Go 1.27.4 toolchain.
+- Use the shared Crabbox skill for maintainer proof instead of a vendored workflow copy; document installation and preserve repository approval rules.
+
+## 0.26.1 - 2026-11-15
+
+**Highlights:** preserve call history and caller identities through chat reconciliation, and fix Go security vulnerabilities.
+
+- Calls: preserve call history and caller identities when hidden-user chats are reconciled with phone-number chats. Thanks @rsampayo (#571).
+- Security: build with Go 1.27.4 to fix GO-2026-6859 while retaining the Go 1.27.0 source minimum. Thanks @artemgetmann (#568).
+- Dependencies: refresh eligible WhatsApp, SQLite, Go support and SQL tooling modules, pnpm, Node build tooling, GoReleaser, and the vulnerability scanner after the 48-hour cooldown; retain Go 1.27.0 and Node 24 minimums.
+
+## 0.26.0 - 2026-11-05
+
+**Highlights:** fresh own replies mark chats read, broadcast sync avoids long stalls, business attachments and M4A audio arrive intact, and networking security fixes.
+
+- Chats: mark a chat read through a fresh reply from this account or `wacli send`, preserving later arrivals; history imports, duplicate replies, reactions, edits, calls, and poll votes leave unread state intact. Thanks @nicolasbiondic (#533).
+- Sync: name broadcast-list chats from local contacts instead of a group query that WhatsApp never answers, so each broadcast message no longer blocks event handling for 75 seconds and stalls `sync --once`. Thanks @ViaxCo (#550).
+- Send: send `.m4a` files as `audio/mp4` instead of the system MIME table's `audio/mp4a-latm`, which WhatsApp clients hide. Thanks @ViaxCo (#549).
+- Messages: preserve document, image, and video header attachments from business templates, interactive messages, and button messages during live and history sync, keeping their body text and enabling normal media downloads. Thanks @daghreri (#543).
+- Sync: keep valid delivery/read receipts after malformed entries in the same batch, report invalid input separately from storage failures, and keep incomplete syncs from advancing freshness. Thanks @jesusvillota (#537).
+- Sync: name the protocol message type in unhandled-payload warnings (`protocolMessage:APP_STATE_SYNC_KEY_SHARE` instead of `protocolMessage`), so a `(message)` placeholder from an internal control can be told apart from a missed mutation. Thanks @3li7alaki (#547, #546).
+- Dependencies: fix reachable HTML parsing vulnerabilities with x/net 0.62.0 and refresh eligible WhatsApp, SQL tooling, gRPC, YAML, and pnpm dependencies after the 48-hour cooldown, retaining Go 1.27.0 and Node 24 minimums.
+- CI: schedule weekly CodeQL main scans while retaining PR and manual analysis.
+
+## 0.25.1 - 2026-10-26
+
+**Highlights:** reliable slow file and voice uploads, plus complete decoding of wrapped history and video notes.
+
+- Send: extend the `send file` and `send voice` attempt timeout by one second per 64 KiB, so uploads slower than 45 seconds no longer fail with `send timed out after 45s`. Thanks @ViaxCo (#535, #534).
+
+- Messages: read wrapped history payloads, grouped iPhone contact-card fields, and round video notes with their media and reply context. Thanks @emanuma03-alt (#529).
+
+- Dependencies: update the GraphQL parser after the 48-hour cooldown, preserving Go 1.27.0 and Node 24 minimums.
+
+## 0.25.0 - 2026-10-23
+
+**Highlights:** opt-in file uploads up to 2048 MiB, durable poll vote retractions, and reliable uncached media downloads.
+
+- Send: add `send file --max-size-mb` to raise the 100 MiB upload cap per send, up to 2048 MiB, with bounded validation and forwarding to a running `sync` delegate. Thanks @aleixrodriala (#525).
 - Polls: retain timestamped vote retractions so older live/history replay, restarts, and phone/LID reconciliation cannot restore withdrawn selections. Thanks @shaun0927 (#516).
-
 - Media: close the read-only cache database before opening a writer so uncached downloads work with WAL sidecars and no running sync. Thanks @stijnhoste (#524).
+- Dependencies: refresh SQL parser and Google API/RPC modules after the 48-hour cooldown, retaining Go 1.27.0 and Node 24 minimums.
 
 ## 0.24.0 - 2026-10-21
 

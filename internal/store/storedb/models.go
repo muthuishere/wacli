@@ -89,6 +89,7 @@ type Message struct {
 	SenderJid          sql.NullString
 	SenderName         sql.NullString
 	Ts                 int64
+	ContentTs          int64
 	FromMe             int64
 	Text               sql.NullString
 	DisplayText        sql.NullString
@@ -143,6 +144,14 @@ type MessagePayloadPurge struct {
 	PurgedAt       int64
 	DeletedAt      int64
 	DeletionReason string
+}
+
+type MessageReceipt struct {
+	ChatJid      string
+	MsgID        string
+	RecipientJid string
+	Status       string
+	Ts           int64
 }
 
 type MessagesFt struct {

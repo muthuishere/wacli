@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"mime"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,8 +20,10 @@ import (
 
 	"github.com/openclaw/wacli/internal/fsutil"
 	"github.com/openclaw/wacli/internal/wa"
+	"github.com/spf13/cobra"
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -41,6 +45,22 @@ func TestDetectSendFileMIMEAddsOpusCodecForOgg(t *testing.T) {
 				t.Fatalf("mime = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestDetectSendFileMIMEUsesAudioMP4ForM4A(t *testing.T) {
+	previous := mime.TypeByExtension(".m4a")
+	if err := mime.AddExtensionType(".m4a", "audio/mp4a-latm"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mime.AddExtensionType(".m4a", previous) })
+	for _, filePath := range []string{"service.m4a", "SERVICE.M4A"} {
+		if got := detectSendFileMIME(filePath, "", nil); got != "audio/mp4" {
+			t.Fatalf("%s: mime = %q, want audio/mp4", filePath, got)
+		}
+	}
+	if got := detectSendFileMIME("service.m4a", "audio/custom", nil); got != "audio/custom" {
+		t.Fatalf("explicit MIME override = %q, want audio/custom", got)
 	}
 }
 
@@ -180,10 +200,105 @@ func TestSendFileCommandValidatesMediaOptionsBeforeStore(t *testing.T) {
 
 func TestSendVoiceCommandExposesSharedSendFlags(t *testing.T) {
 	cmd := newSendVoiceCmd(&rootFlags{})
-	for _, name := range []string{"to", "pick", "file", "mime", "reply-to", "reply-to-sender", "post-send-wait"} {
+	for _, name := range []string{"to", "pick", "file", "mime", "reply-to", "reply-to-sender", "seconds", "waveform", "post-send-wait"} {
 		if cmd.Flags().Lookup(name) == nil {
 			t.Fatalf("missing --%s flag", name)
 		}
+	}
+}
+
+func TestParseVoiceNoteMetadata(t *testing.T) {
+	int64p := func(v int64) *int64 { return &v }
+	withLevel := func(i, level int) []int {
+		levels := testVoiceWaveform()
+		levels[i] = level
+		return levels
+	}
+	for _, tc := range []struct {
+		name         string
+		seconds      *int64
+		waveform     []int
+		ptt          bool
+		wantSeconds  uint32
+		wantWaveform bool
+		wantErr      string
+	}{
+		{name: "neither given", ptt: true},
+		{name: "neither given outside voice notes"},
+		{name: "both", seconds: int64p(24), waveform: testVoiceWaveform(), ptt: true, wantSeconds: 24, wantWaveform: true},
+		{name: "seconds alone", seconds: int64p(1), ptt: true, wantSeconds: 1},
+		{name: "waveform alone", waveform: testVoiceWaveform(), ptt: true, wantWaveform: true},
+		{name: "zero seconds", seconds: int64p(0), ptt: true, wantErr: "seconds must be a whole number from 1 to 4294967295, got 0"},
+		{name: "negative seconds", seconds: int64p(-3), ptt: true, wantErr: "seconds must be a whole number from 1 to 4294967295, got -3"},
+		{name: "seconds beyond the message field", seconds: int64p(1 << 32), ptt: true, wantErr: "got 4294967296"},
+		{name: "short waveform", waveform: []int{1, 2, 3}, ptt: true, wantErr: "waveform must have exactly 64 levels, got 3"},
+		{name: "empty waveform", waveform: []int{}, ptt: true, wantErr: "waveform must have exactly 64 levels, got 0"},
+		{name: "long waveform", waveform: append(testVoiceWaveform(), 0), ptt: true, wantErr: "got 65"},
+		{name: "level above 100", waveform: withLevel(5, 101), ptt: true, wantErr: "waveform[5] is 101; each level must be 0..100"},
+		{name: "negative level", waveform: withLevel(63, -1), ptt: true, wantErr: "waveform[63] is -1"},
+		{name: "seconds on a plain file", seconds: int64p(3), wantErr: "seconds only apply to a voice note"},
+		{name: "waveform on a plain file", waveform: testVoiceWaveform(), wantErr: "waveform only apply to a voice note"},
+		{name: "both on a plain file", seconds: int64p(3), waveform: testVoiceWaveform(), wantErr: "seconds and waveform only apply to a voice note"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseVoiceNoteMetadata(tc.seconds, tc.waveform, tc.ptt)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("error = %v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseVoiceNoteMetadata: %v", err)
+			}
+			if got.seconds != tc.wantSeconds {
+				t.Fatalf("seconds = %d, want %d", got.seconds, tc.wantSeconds)
+			}
+			if !tc.wantWaveform {
+				if got.waveform != nil {
+					t.Fatalf("waveform = %v, want none", got.waveform)
+				}
+				return
+			}
+			for i, level := range tc.waveform {
+				if got.waveform[i] != byte(level) {
+					t.Fatalf("waveform[%d] = %d, want %d", i, got.waveform[i], level)
+				}
+			}
+		})
+	}
+}
+
+func TestSendVoiceCommandsValidateVoiceMetadataBeforeStore(t *testing.T) {
+	short := "--waveform=1,2,3"
+	for _, tc := range []struct {
+		name string
+		cmd  func(*rootFlags) *cobra.Command
+		args []string
+		want string
+	}{
+		{name: "voice short waveform", cmd: newSendVoiceCmd, args: []string{short}, want: "waveform must have exactly 64 levels, got 3"},
+		{name: "voice zero seconds", cmd: newSendVoiceCmd, args: []string{"--seconds", "0"}, want: "seconds must be a whole number from 1"},
+		{name: "voice level out of range", cmd: newSendVoiceCmd, args: []string{"--waveform", strings.Repeat("0,", 63) + "101"}, want: "waveform[63] is 101"},
+		{name: "file seconds without ptt", cmd: newSendFileCmd, args: []string{"--seconds", "3"}, want: "seconds only apply to a voice note"},
+		{name: "file ptt short waveform", cmd: newSendFileCmd, args: []string{"--ptt", short}, want: "waveform must have exactly 64 levels"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			storeDir := t.TempDir()
+			cmd := tc.cmd(&rootFlags{storeDir: storeDir})
+			cmd.SetArgs(append([]string{"--to", "15551234567", "--file", "missing.ogg"}, tc.args...))
+			err := cmd.Execute()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("command error = %v, want %q", err, tc.want)
+			}
+			entries, err := os.ReadDir(storeDir)
+			if err != nil {
+				t.Fatalf("read store directory: %v", err)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("invalid command opened store: %v", entries)
+			}
+		})
 	}
 }
 
@@ -334,10 +449,13 @@ func TestProbeAudioMetadataWithFFmpeg(t *testing.T) {
 		t.Skipf("ffmpeg could not generate Opus fixture: %v", err)
 	}
 
-	if seconds := probeAudioSeconds(context.Background(), path); seconds != 1 {
-		t.Fatalf("seconds = %d, want 1", seconds)
+	if seconds, err := probeAudioSeconds(context.Background(), path); err != nil || seconds != 1 {
+		t.Fatalf("seconds = %d (%v), want 1", seconds, err)
 	}
-	waveform := probeAudioWaveform(context.Background(), path)
+	waveform, err := probeAudioWaveform(context.Background(), path)
+	if err != nil {
+		t.Fatalf("probeAudioWaveform: %v", err)
+	}
 	if len(waveform) != voiceWaveformSamples {
 		t.Fatalf("waveform length = %d, want %d", len(waveform), voiceWaveformSamples)
 	}
@@ -364,7 +482,10 @@ func TestProbeAudioWaveformCapsFFmpegStdout(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := probeAudioWaveform(context.Background(), input)
+	got, err := probeAudioWaveform(context.Background(), input)
+	if err != nil {
+		t.Fatalf("probeAudioWaveform: %v", err)
+	}
 	full := patternedWaveformPCM(testWaveformPCMCap, testWaveformPCMCap*2)
 	want := waveformFromPCM16LE(full[:testWaveformPCMCap])
 	uncapped := waveformFromPCM16LE(full)
@@ -384,12 +505,18 @@ func TestProbeAudioWaveformShortDecodeExitStatus(t *testing.T) {
 		t.Run(strconv.Itoa(exitCode), func(t *testing.T) {
 			installFakeFFmpegPCMWriter(t, 512, 1024)
 			t.Setenv("FAKE_FFMPEG_EXIT", strconv.Itoa(exitCode))
-			got := probeAudioWaveform(context.Background(), "voice.ogg")
+			got, err := probeAudioWaveform(context.Background(), "voice.ogg")
 			if exitCode != 0 {
 				if got != nil {
 					t.Fatal("failed decoder returned a waveform from partial PCM")
 				}
+				if err == nil || !strings.Contains(err.Error(), "ffmpeg: exit status 1") {
+					t.Fatalf("failed decoder error = %v, want ffmpeg's exit status", err)
+				}
 				return
+			}
+			if err != nil {
+				t.Fatalf("probeAudioWaveform: %v", err)
 			}
 			if want := waveformFromPCM16LE(patternedWaveformPCM(512, 1024)); !bytes.Equal(got, want) {
 				t.Fatalf("short waveform = %v, want %v", got, want)
@@ -496,5 +623,114 @@ func TestAttachSendFileReplyContext(t *testing.T) {
 				t.Fatalf("context info was not attached")
 			}
 		})
+	}
+}
+
+func TestResolveSendFileMaxSize(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		requested int64
+		want      int64
+		wantErr   bool
+	}{
+		{name: "default", requested: 0, want: maxSendFileSize},
+		{name: "raised", requested: 500 * 1024 * 1024, want: 500 * 1024 * 1024},
+		{name: "whatsapp limit", requested: maxSendFileSizeLimit, want: maxSendFileSizeLimit},
+		{name: "over whatsapp limit", requested: maxSendFileSizeLimit + 1, wantErr: true},
+		{name: "negative", requested: -1, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveSendFileMaxSize(tc.requested)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got %d", got)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("resolveSendFileMaxSize(%d) = %d, %v; want %d", tc.requested, got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestSendFileMaxSizeFromMB(t *testing.T) {
+	if got, err := sendFileMaxSizeFromMB(150); err != nil || got != 150*1024*1024 {
+		t.Fatalf("150 MiB = %d, %v", got, err)
+	}
+	if got, err := sendFileMaxSizeFromMB(2048); err != nil || got != maxSendFileSizeLimit {
+		t.Fatalf("2048 MiB = %d, %v", got, err)
+	}
+	for _, mb := range []int64{0, -5, 2049, (1 << 44) + 100, 1 << 44, 1<<63 - 1} {
+		if _, err := sendFileMaxSizeFromMB(mb); err == nil {
+			t.Fatalf("expected error for %d MiB", mb)
+		}
+	}
+}
+
+func TestReadSendFileDataLimitedHonorsRaisedCap(t *testing.T) {
+	path := t.TempDir() + "/doc.bin"
+	if err := fsutil.WritePrivateFile(path, []byte("0123456789A")); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if _, err := readSendFileDataLimited(path, 10); err == nil || !strings.Contains(err.Error(), "file too large") {
+		t.Fatalf("expected file too large under a 10 byte cap, got %v", err)
+	}
+	data, err := readSendFileDataLimited(path, 11)
+	if err != nil || string(data) != "0123456789A" {
+		t.Fatalf("raised cap: %q, %v", data, err)
+	}
+}
+
+func TestSendFileCommandExposesMaxSizeFlag(t *testing.T) {
+	flag := newSendFileCmd(&rootFlags{}).Flags().Lookup("max-size-mb")
+	if flag == nil {
+		t.Fatal("missing --max-size-mb flag")
+	}
+	if flag.DefValue != "100" {
+		t.Fatalf("--max-size-mb default = %s, want 100", flag.DefValue)
+	}
+}
+
+func TestSendDelegateRequestCarriesMaxSize(t *testing.T) {
+	raw, err := json.Marshal(sendDelegateRequest{Kind: "file", MaxSizeBytes: 300 * 1024 * 1024})
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	var back sendDelegateRequest
+	if err := json.Unmarshal(raw, &back); err != nil || back.MaxSizeBytes != 300*1024*1024 {
+		t.Fatalf("round trip: %+v, %v (%s)", back, err, raw)
+	}
+	raw, _ = json.Marshal(sendDelegateRequest{Kind: "file"})
+	if strings.Contains(string(raw), "max_size_bytes") {
+		t.Fatalf("default cap should be omitted from the request: %s", raw)
+	}
+}
+
+func TestSendFileRejectsInvalidCapBeforeRead(t *testing.T) {
+	for _, cap := range []int64{-1, maxSendFileSizeLimit + 1, 1<<63 - 1} {
+		_, err := sendFile(context.Background(), nil, types.JID{}, "missing-file", sendFileOptions{maxSize: cap})
+		if err == nil || !strings.Contains(err.Error(), "max file size") {
+			t.Fatalf("cap %d: expected cap validation before reading, got %v", cap, err)
+		}
+	}
+}
+
+func TestDelegatedFileRejectsInvalidCapBeforeRecipient(t *testing.T) {
+	for _, cap := range []int64{-1, maxSendFileSizeLimit + 1, 1<<63 - 1} {
+		_, err := executeDelegatedFile(context.Background(), nil, sendDelegateRequest{Kind: "file", MaxSizeBytes: cap})
+		if err == nil || !strings.Contains(err.Error(), "max file size") {
+			t.Fatalf("cap %d: expected cap validation before recipient lookup, got %v", cap, err)
+		}
+	}
+}
+
+func TestSendFileCommandRejectsInvalidCapBeforeStore(t *testing.T) {
+	for _, cap := range []string{"0", "-1", "2049", "17592186044516", "9223372036854775807"} {
+		cmd := newSendFileCmd(&rootFlags{readOnly: true})
+		cmd.SetArgs([]string{"--to", "15550001111", "--file", "missing-file", "--max-size-mb", cap})
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "--max-size-mb") {
+			t.Fatalf("cap %s: expected cap validation before store access, got %v", cap, err)
+		}
 	}
 }

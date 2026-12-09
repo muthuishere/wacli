@@ -18,7 +18,7 @@
 - **FTS5 table** is a separate trigger-synced table in `wacli.db`; requires `-tags sqlite_fts5` at build time.
 - **Store lock**: a `LOCK` file in the store dir is acquired before any write operation; `--lock-wait` controls the wait timeout.
 - **Read-only mode**: `--read-only` flag or `WACLI_READONLY=1` env; write commands exit immediately with a clear error.
-- **Send retry**: bounded 45 s attempt timeout; retries once after reconnect for stale-session / usync-timeout errors.
+- **Send retry**: bounded 45 s attempt timeout (file and voice sends add 1 s per 64 KiB for the upload); retries once after reconnect for stale-session / usync-timeout errors.
 - **Store path precedence**: `--store` flag → `WACLI_STORE_DIR` env → XDG `~/.local/state/wacli` on Linux (legacy `~/.wacli` fallback) → `~/.wacli` elsewhere.
 
 ## Build, Test, and Development Commands
@@ -48,6 +48,7 @@
 - Keep commits focused; avoid bundling unrelated changes.
 - PRs should state: what changed, why, how it was tested, and any new flags or env vars.
 - Run the full gate locally before opening a PR; CI runs the same commands.
+- In PR evidence, distinguish fake/disposable-store tests from checks with a live WhatsApp account, and do not include private messages, contact details, session data, or credentials.
 - New contributors: add `Co-authored-by:` trailers when building on their work.
 
 ## Agent Notes
@@ -55,3 +56,7 @@
 - For agent-safe execution, pass `--read-only` (or set `WACLI_READONLY=1`) to prevent writes.
 - Prefer `--json` output for machine-readable parsing.
 - Do not add dependencies or change build tooling without confirming with the maintainer.
+
+## Shared Maintainer Skills
+
+Before Crabbox work, read [shared skill installation](.agents/skills/README.md).
