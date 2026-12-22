@@ -16,6 +16,19 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func TestDisconnectedGroupAndPresenceOperations(t *testing.T) {
+	c := &Client{}
+	if _, err := c.GetJoinedGroups(t.Context()); err == nil || err.Error() != "not connected" {
+		t.Fatalf("groups: %v", err)
+	}
+	if err := c.SendPresence(t.Context(), types.PresenceAvailable); err == nil || err.Error() != "not connected" {
+		t.Fatalf("presence: %v", err)
+	}
+	if _, err := c.GroupInfoSnapshot(t.Context(), types.EmptyJID); !errors.Is(err, ErrNotConnected) {
+		t.Fatalf("snapshot: %v", err)
+	}
+}
+
 func TestNewEnablesRetryMessageStore(t *testing.T) {
 	c, err := New(Options{StorePath: filepath.Join(t.TempDir(), "session.db")})
 	if err != nil {
@@ -297,7 +310,7 @@ func TestQRChannelEventError(t *testing.T) {
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			err := qrChannelEventError(tt.evt)
+			err := qrChannelEventError(tt.evt, false)
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("error = %v, want substring %q", err, tt.want)
 			}
@@ -384,5 +397,12 @@ func TestSetHistorySyncLimits(t *testing.T) {
 	cfg = waStore.DeviceProps.GetHistorySyncConfig()
 	if cfg.GetFullSyncSizeMbLimit() != 2048 || cfg.GetFullSyncDaysLimit() != 7300 {
 		t.Fatalf("size = %d MB, days = %d, want 2048, 7300", cfg.GetFullSyncSizeMbLimit(), cfg.GetFullSyncDaysLimit())
+	}
+}
+
+func TestPhonePairingTimeoutNamesPhoneCode(t *testing.T) {
+	err := qrChannelEventError(whatsmeow.QRChannelTimeout, true)
+	if err == nil || !strings.Contains(err.Error(), "phone pairing timed out") || !strings.Contains(err.Error(), "auth --phone") {
+		t.Fatalf("timeout = %v", err)
 	}
 }

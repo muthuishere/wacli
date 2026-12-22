@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mdp/qrterminal/v3"
@@ -24,18 +25,23 @@ import (
 )
 
 type Options struct {
-	StorePath string
+	RecordSendIntent func(context.Context, types.JID, types.MessageID) error
+	StorePath        string
 	// The application owns durable, account-scoped key recovery metadata.
 	KeyStateStore AppStateKeyStateStore
 }
 
 type Client struct {
-	opts Options
+	healthGeneration    atomic.Uint64
+	phoneRecovery       atomic.Pointer[phoneRecoveryWait]
+	healthProbeInFlight atomic.Bool
+	opts                Options
 
-	mu             sync.Mutex
-	client         *whatsmeow.Client
-	container      *sqlstore.Container
-	contactJournal *ContactStoreJournal
+	mu              sync.Mutex
+	client          *whatsmeow.Client
+	container       *sqlstore.Container
+	contactJournal  *ContactStoreJournal
+	pairCodeFailure chan struct{}
 }
 
 // ContactJournal returns the journal of whatsmeow's contact store writes for
@@ -62,6 +68,7 @@ func New(opts Options) (*Client, error) {
 }
 
 func (c *Client) Close() {
+	c.healthGeneration.Add(1)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.client != nil {
@@ -76,6 +83,7 @@ func (c *Client) Close() {
 
 // Disconnect stops the socket while retaining the session store for reconnects.
 func (c *Client) Disconnect() {
+	c.healthGeneration.Add(1)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.client != nil {
@@ -109,6 +117,17 @@ func (c *Client) LinkedLID() string {
 		return ""
 	}
 	return lid.ToNonAD().String()
+}
+
+// Release the wrapper lock before calling the SDK.
+func (c *Client) connectedClient() *whatsmeow.Client {
+	c.mu.Lock()
+	cli := c.client
+	c.mu.Unlock()
+	if cli == nil || !cli.IsConnected() {
+		return nil
+	}
+	return cli
 }
 
 func (c *Client) IsConnected() bool {
@@ -197,6 +216,7 @@ type ConnectOptions struct {
 }
 
 func (c *Client) Connect(ctx context.Context, opts ConnectOptions) error {
+	c.healthGeneration.Add(1)
 	c.mu.Lock()
 	cli := c.client
 	c.mu.Unlock()
@@ -211,6 +231,21 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) error {
 	authed := cli.Store != nil && cli.Store.ID != nil
 	if !authed && !opts.AllowQR && opts.PairPhoneNumber == "" {
 		return fmt.Errorf("not authenticated; run `wacli auth`")
+	}
+
+	var pairFailure chan struct{}
+	if !authed && opts.PairPhoneNumber != "" {
+		pairFailure = make(chan struct{}, 1)
+		c.mu.Lock()
+		c.pairCodeFailure = pairFailure
+		c.mu.Unlock()
+		defer func() {
+			c.mu.Lock()
+			if c.pairCodeFailure == pairFailure {
+				c.pairCodeFailure = nil
+			}
+			c.mu.Unlock()
+		}()
 	}
 
 	var qrChan <-chan whatsmeow.QRChannelItem
@@ -270,12 +305,19 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) error {
 		return nil
 	}
 
-	// Wait for QR flow to succeed or fail.
+	return waitForPairing(ctx, opts, qrChan, pairFailure, func() (string, error) {
+		return cli.PairPhone(ctx, opts.PairPhoneNumber, true, whatsmeow.PairClientChrome, "Chrome (Linux)")
+	})
+}
+
+func waitForPairing(ctx context.Context, opts ConnectOptions, qrChan <-chan whatsmeow.QRChannelItem, pairFailure <-chan struct{}, pairPhone func() (string, error)) error {
 	pairCodeRequested := false
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-pairFailure:
+			return fmt.Errorf("phone pairing failed; run `wacli auth --phone NUMBER` again for a new code, or use `wacli auth` to pair by QR")
 		case evt, ok := <-qrChan:
 			if !ok {
 				return fmt.Errorf("QR channel closed")
@@ -286,7 +328,7 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) error {
 					if pairCodeRequested {
 						continue
 					}
-					code, err := cli.PairPhone(ctx, opts.PairPhoneNumber, true, whatsmeow.PairClientChrome, "Chrome (Linux)")
+					code, err := pairPhone()
 					if err != nil {
 						return fmt.Errorf("pair phone: %w", err)
 					}
@@ -302,7 +344,7 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) error {
 			case evt == whatsmeow.QRChannelSuccess:
 				return nil
 			default:
-				if err := qrChannelEventError(evt); err != nil {
+				if err := qrChannelEventError(evt, opts.PairPhoneNumber != ""); err != nil {
 					return err
 				}
 			}
@@ -310,7 +352,10 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) error {
 	}
 }
 
-func qrChannelEventError(evt whatsmeow.QRChannelItem) error {
+func qrChannelEventError(evt whatsmeow.QRChannelItem, phonePairing bool) error {
+	if phonePairing && evt == whatsmeow.QRChannelTimeout {
+		return fmt.Errorf("phone pairing timed out or the connection closed; run `wacli auth --phone NUMBER` again to get a new code")
+	}
 	switch {
 	case evt == whatsmeow.QRChannelTimeout:
 		return fmt.Errorf("QR code timed out; run `wacli auth` again to get a new code")
@@ -344,6 +389,24 @@ func (c *Client) AddEventHandler(handler func(any)) uint32 {
 	return cli.AddEventHandler(handler)
 }
 
+// AddEventHandlerWithSuccessStatus registers a handler whose false return makes
+// whatsmeow withhold the delivery receipt, allowing the server to redeliver the event.
+func (c *Client) AddEventHandlerWithSuccessStatus(handler func(any) bool) uint32 {
+	c.mu.Lock()
+	cli := c.client
+	c.mu.Unlock()
+	if cli == nil {
+		return 0
+	}
+	return cli.AddEventHandlerWithSuccessStatus(func(evt any) bool {
+		ok := handler(evt)
+		if ok {
+			c.observePhoneRecovery(evt)
+		}
+		return ok
+	})
+}
+
 func (c *Client) RemoveEventHandler(id uint32) {
 	c.mu.Lock()
 	cli := c.client
@@ -352,6 +415,16 @@ func (c *Client) RemoveEventHandler(id uint32) {
 		return
 	}
 	cli.RemoveEventHandler(id)
+}
+
+func (c *Client) DecryptComment(ctx context.Context, evt *events.Message) (*waE2E.Message, error) {
+	c.mu.Lock()
+	cli := c.client
+	c.mu.Unlock()
+	if cli == nil {
+		return nil, fmt.Errorf("whatsapp client is not initialized")
+	}
+	return cli.DecryptComment(ctx, evt)
 }
 
 func (c *Client) DecryptSecretEncryptedMessage(ctx context.Context, evt *events.Message) (*waE2E.Message, error) {
@@ -378,10 +451,8 @@ func (c *Client) DeleteHistorySyncMedia(ctx context.Context, notif *waE2E.Histor
 }
 
 func (c *Client) DecryptReaction(ctx context.Context, reaction *events.Message) (*waProto.ReactionMessage, error) {
-	c.mu.Lock()
-	cli := c.client
-	c.mu.Unlock()
-	if cli == nil || !cli.IsConnected() {
+	cli := c.connectedClient()
+	if cli == nil {
 		return nil, fmt.Errorf("not connected")
 	}
 	return cli.DecryptReaction(ctx, reaction)
@@ -397,12 +468,12 @@ func (c *Client) ParseWebMessage(chatJID types.JID, webMsg *waWeb.WebMessageInfo
 	return cli.ParseWebMessage(chatJID, webMsg)
 }
 
-func (c *Client) SetManualHistorySyncDownload(enabled bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.client != nil {
-		c.client.ManualHistorySyncDownload = enabled
+func (c *Client) SendHistorySyncReceipt(ctx context.Context, id types.MessageID) error {
+	cli := c.connectedClient()
+	if cli == nil {
+		return fmt.Errorf("not connected")
 	}
+	return cli.SendProtocolMessageReceipt(ctx, id, types.ReceiptTypeHistorySync)
 }
 
 func (c *Client) DownloadHistorySync(ctx context.Context, notif *waE2E.HistorySyncNotification) (*waHistorySync.HistorySync, error) {
@@ -416,10 +487,8 @@ func (c *Client) DownloadHistorySync(ctx context.Context, notif *waE2E.HistorySy
 }
 
 func (c *Client) RequestHistorySyncOnDemand(ctx context.Context, lastKnown types.MessageInfo, count int) (types.MessageID, error) {
-	c.mu.Lock()
-	cli := c.client
-	c.mu.Unlock()
-	if cli == nil || !cli.IsConnected() {
+	cli := c.connectedClient()
+	if cli == nil {
 		return "", fmt.Errorf("not connected")
 	}
 	if count <= 0 {
@@ -446,10 +515,8 @@ func (c *Client) RequestHistorySyncOnDemand(ctx context.Context, lastKnown types
 }
 
 func (c *Client) RequestAppStateRecovery(ctx context.Context, name string) (types.MessageID, error) {
-	c.mu.Lock()
-	cli := c.client
-	c.mu.Unlock()
-	if cli == nil || !cli.IsConnected() {
+	cli := c.connectedClient()
+	if cli == nil {
 		return "", fmt.Errorf("not connected")
 	}
 	name = strings.TrimSpace(name)
@@ -465,10 +532,8 @@ func (c *Client) RequestAppStateRecovery(ctx context.Context, name string) (type
 }
 
 func (c *Client) FetchAppState(ctx context.Context, name string, fullSync, onlyIfNotSynced bool) error {
-	c.mu.Lock()
-	cli := c.client
-	c.mu.Unlock()
-	if cli == nil || !cli.IsConnected() {
+	cli := c.connectedClient()
+	if cli == nil {
 		return fmt.Errorf("not connected")
 	}
 	name = strings.TrimSpace(name)
@@ -482,10 +547,8 @@ func (c *Client) FetchAppState(ctx context.Context, name string, fullSync, onlyI
 // resulting events, so callers can persist that exact collection atomically
 // with their own recovery marker protocol.
 func (c *Client) FetchAppStateEvents(ctx context.Context, name string, fullSync, onlyIfNotSynced bool) ([]any, error) {
-	c.mu.Lock()
-	cli := c.client
-	c.mu.Unlock()
-	if cli == nil || !cli.IsConnected() {
+	cli := c.connectedClient()
+	if cli == nil {
 		return nil, fmt.Errorf("not connected")
 	}
 	name = strings.TrimSpace(name)
@@ -499,10 +562,8 @@ func (c *Client) FetchAppStateEvents(ctx context.Context, name string, fullSync,
 }
 
 func (c *Client) GetGroupInfo(ctx context.Context, jid types.JID) (*types.GroupInfo, error) {
-	c.mu.Lock()
-	cli := c.client
-	c.mu.Unlock()
-	if cli == nil || !cli.IsConnected() {
+	cli := c.connectedClient()
+	if cli == nil {
 		return nil, fmt.Errorf("not connected")
 	}
 	return cli.GetGroupInfo(ctx, jid)
@@ -510,10 +571,8 @@ func (c *Client) GetGroupInfo(ctx context.Context, jid types.JID) (*types.GroupI
 
 // SendChatPresence sends a typing or paused indicator to a chat.
 func (c *Client) SendChatPresence(ctx context.Context, jid types.JID, state types.ChatPresence, media types.ChatPresenceMedia) error {
-	c.mu.Lock()
-	cli := c.client
-	c.mu.Unlock()
-	if cli == nil || !cli.IsConnected() {
+	cli := c.connectedClient()
+	if cli == nil {
 		return fmt.Errorf("not connected")
 	}
 	return cli.SendChatPresence(ctx, jid, state, media)
@@ -531,10 +590,8 @@ func sendInitialAvailablePresence(ctx context.Context, cli *whatsmeow.Client) {
 
 // SendPresence updates the authenticated account's global presence status.
 func (c *Client) SendPresence(ctx context.Context, presence types.Presence) error {
-	c.mu.Lock()
-	cli := c.client
-	c.mu.Unlock()
-	if cli == nil || !cli.IsConnected() {
+	cli := c.connectedClient()
+	if cli == nil {
 		return fmt.Errorf("not connected")
 	}
 	return cli.SendPresence(ctx, presence)
@@ -543,10 +600,8 @@ func (c *Client) SendPresence(ctx context.Context, presence types.Presence) erro
 // SubscribePresence asks WhatsApp to send a user's presence (online, last
 // seen) to this connection. The subscription ends with the connection.
 func (c *Client) SubscribePresence(ctx context.Context, jid types.JID) error {
-	c.mu.Lock()
-	cli := c.client
-	c.mu.Unlock()
-	if cli == nil || !cli.IsConnected() {
+	cli := c.connectedClient()
+	if cli == nil {
 		return fmt.Errorf("not connected")
 	}
 	return cli.SubscribePresence(ctx, jid)

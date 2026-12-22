@@ -74,6 +74,12 @@ type PollAddOptionRef struct {
 }
 
 type ParsedMessage struct {
+	Housekeeping     bool                `json:"-"`
+	HDParentKey      *waProto.MessageKey `json:"-"`
+	ParentMsgID      string              `json:",omitempty"`
+	AssociationType  string              `json:",omitempty"`
+	MemberLabel      *waE2E.MemberLabel  `json:"-"`
+	MentionedJIDs    []string
 	Chat             types.JID
 	ID               string
 	SenderJID        string
@@ -122,7 +128,7 @@ func ParseLiveMessage(evt *events.Message) ParsedMessage {
 		applyDeviceSentDestination(evt.Info.DeviceSentMeta.DestinationJID, &msg)
 	}
 
-	markUnhandledPayload(extractWAProto(evt.Message, &msg), &msg)
+	parseMessagePayload(evt, &msg)
 	return msg
 }
 
@@ -165,14 +171,29 @@ func ParseHistoryMessage(chatJID string, hist *waProto.WebMessageInfo) ParsedMes
 		if evt.IsEdit {
 			pm.Edited = true
 		}
-		markUnhandledPayload(extractWAProto(evt.Message, &pm), &pm)
+		parseMessagePayload(evt, &pm)
 	}
 	return pm
 }
 
-// HasContent reports whether parsing produced anything storable. A message with
-// no content is persisted with a "(message)" placeholder, which is
-// indistinguishable from a message that genuinely carried nothing.
+func parseMessagePayload(evt *events.Message, pm *ParsedMessage) {
+	leaf := extractWAProto(evt.Message, pm)
+	if !pm.Edited && !evt.IsEdit && !pm.Revoked {
+		if p := evt.Message.GetProtocolMessage(); p.GetType() == waE2E.ProtocolMessage_GROUP_MEMBER_LABEL_CHANGE {
+			if label := p.GetMemberLabel(); label != nil && label.Label != nil && label.GetLabelTimestamp() > pm.MemberLabel.GetLabelTimestamp() {
+				pm.MemberLabel = label
+			}
+		}
+		if leaf == evt.Message && !pm.HasContent() && housekeepingOnly(evt) {
+			pm.Housekeeping = true
+			return
+		}
+	}
+	markUnhandledPayload(leaf, pm)
+}
+
+// HasContent reports whether parsing produced chat content. Unknown payloads
+// still get a placeholder unless the entire message is known housekeeping.
 func (pm ParsedMessage) HasContent() bool {
 	return strings.TrimSpace(pm.Text) != "" ||
 		pm.Media != nil ||
@@ -247,7 +268,9 @@ func extractWAProto(m *waProto.Message, pm *ParsedMessage) *waProto.Message {
 		return m
 	}
 	if inner := contentWrapper(m); inner != nil {
-		return extractWAProto(inner, pm)
+		leaf := extractWAProto(inner, pm)
+		extractHDParent(m, pm)
+		return leaf
 	}
 	if comment := m.GetCommentMessage(); comment.GetMessage() != nil {
 		leaf := extractWAProto(comment.GetMessage(), pm)
@@ -268,6 +291,7 @@ func extractWAProto(m *waProto.Message, pm *ParsedMessage) *waProto.Message {
 	extractReaction(m, pm)
 	extractPlainText(m, pm)
 	extractMedia(m, pm)
+	extractHDParent(m, pm)
 	extractLocation(m, pm)
 	extractContactText(m, pm)
 	extractBusinessText(m, pm)
@@ -278,7 +302,12 @@ func extractWAProto(m *waProto.Message, pm *ParsedMessage) *waProto.Message {
 	extractCallLog(m, pm)
 	extractAlbum(m, pm)
 
+	if pm.HasContent() {
+		pm.MentionedJIDs = []string{}
+	}
 	if ctx := contextInfoForMessage(m); ctx != nil {
+		pm.MemberLabel = ctx.GetMemberLabel()
+		pm.MentionedJIDs = append([]string{}, ctx.GetMentionedJID()...)
 		if id := strings.TrimSpace(ctx.GetStanzaID()); id != "" {
 			pm.ReplyToID = id
 		}
@@ -306,7 +335,9 @@ func applyDeviceSentDestination(destination string, pm *ParsedMessage) {
 
 func extractProtocolMutation(m *waProto.Message, pm *ParsedMessage) (*waProto.Message, bool) {
 	protocol := m.GetProtocolMessage()
-	if protocol == nil {
+	// GetType defaults to REVOKE. A history notification can carry a key
+	// and omit the enum without deleting the referenced message.
+	if protocol == nil || (protocol.Type == nil && protocol.HistorySyncNotification != nil) {
 		return nil, false
 	}
 	switch protocol.GetType() {
@@ -329,6 +360,9 @@ func extractProtocolMutation(m *waProto.Message, pm *ParsedMessage) (*waProto.Me
 	}
 }
 
+// A protocol key is relative to its sender. For incoming events its remote
+// chat can be us, and fromMe describes the other person's message. Only an
+// outgoing carrier can supply our own direction, including an admin revoke.
 func applyProtocolKey(key *waProto.MessageKey, pm *ParsedMessage) {
 	if key == nil || pm == nil {
 		return
@@ -336,16 +370,18 @@ func applyProtocolKey(key *waProto.MessageKey, pm *ParsedMessage) {
 	if id := strings.TrimSpace(key.GetID()); id != "" {
 		pm.ID = id
 	}
-	if remote := strings.TrimSpace(key.GetRemoteJID()); remote != "" {
-		if chat, err := types.ParseJID(remote); err == nil {
-			pm.Chat = chat
+	if pm.Chat.IsEmpty() {
+		if remote := strings.TrimSpace(key.GetRemoteJID()); remote != "" {
+			if chat, err := types.ParseJID(remote); err == nil {
+				pm.Chat = chat
+			}
 		}
+	}
+	if pm.FromMe && key.FromMe != nil {
+		pm.FromMe = key.GetFromMe()
 	}
 	if participant := strings.TrimSpace(key.GetParticipant()); participant != "" {
 		pm.SenderJID = participant
-	}
-	if key.FromMe != nil {
-		pm.FromMe = key.GetFromMe()
 	}
 }
 

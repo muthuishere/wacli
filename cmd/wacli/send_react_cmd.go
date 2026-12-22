@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -38,7 +39,7 @@ func newSendReactCmd(flags *rootFlags) *cobra.Command {
 
 			a, lk, err := newApp(ctx, flags, true, false)
 			if err != nil {
-				resp, delegated, delegateErr := tryDelegateSend(ctx, flags, err, sendDelegateRequest{
+				return delegateSendAndPrint(ctx, flags, err, sendDelegateRequest{
 					Kind:           "react",
 					To:             to,
 					ID:             msgID,
@@ -46,27 +47,18 @@ func newSendReactCmd(flags *rootFlags) *cobra.Command {
 					Sender:         sender,
 					PostSendWaitMS: durationMillis(postSendWait),
 				})
-				if delegated {
-					if delegateErr != nil {
-						return delegateErr
-					}
-					return writeDelegatedSendOutput(flags, "react", resp)
-				}
-				return err
 			}
 			defer closeApp(a, lk)
 
-			if err := a.EnsureAuthed(ctx); err != nil {
-				return err
-			}
-			if err := a.Connect(ctx, false, nil); err != nil {
+			if err := connectAuthenticated(ctx, a); err != nil {
 				return err
 			}
 
-			chat, senderJID, err := reactionTarget(to, sender)
+			chat, senderJID, ownershipWarning, err := resolveReactionTarget(ctx, a.DB(), a.WA(), to, sender, msgID)
 			if err != nil {
 				return err
 			}
+			warnSend(os.Stderr, ownershipWarning)
 			chat = warmupRecipient(ctx, a.WA(), chat, os.Stderr)
 			if err := warnRapidSendIfNeeded(a.StoreDir(), time.Now().UTC(), os.Stderr); err != nil {
 				return err
@@ -105,7 +97,7 @@ func newSendReactCmd(flags *rootFlags) *cobra.Command {
 	cmd.Flags().StringVar(&to, "to", "", "recipient phone number (+E164 and formatting ok) or JID")
 	cmd.Flags().StringVar(&msgID, "id", "", "target message ID")
 	cmd.Flags().StringVar(&emoji, "reaction", "\U0001f44d", "reaction emoji (pass an empty string to remove)")
-	cmd.Flags().StringVar(&sender, "sender", "", "message sender JID (required for group messages)")
+	cmd.Flags().StringVar(&sender, "sender", "", "message sender JID (required for group messages; in direct chats, defaults to the target's sender in the local store)")
 	cmd.Flags().DurationVar(&postSendWait, "post-send-wait", postSendRetryReceiptWait, "keep the connection alive after send so retry receipts can be handled (0 disables)")
 	return cmd
 }
@@ -126,6 +118,45 @@ func reactionTarget(to, sender string) (types.JID, types.JID, error) {
 		return types.JID{}, types.JID{}, fmt.Errorf("--sender is required for group reactions")
 	}
 	return chat, senderJID, nil
+}
+
+// An empty sender means an own-message key in whatsmeow. Resolve incoming
+// direct-chat targets before both direct and delegated sends build that key.
+func resolveReactionTarget(ctx context.Context, db reactionMessageGetter, resolver outboundTextResolver, to, sender, msgID string) (types.JID, types.JID, string, error) {
+	chat, senderJID, err := reactionTarget(to, sender)
+	if err != nil {
+		return types.JID{}, types.JID{}, "", err
+	}
+	senderJID, warning, err := directReactionSender(ctx, db, resolver, chat, senderJID, msgID)
+	return chat, senderJID, warning, err
+}
+
+func directReactionSender(ctx context.Context, db reactionMessageGetter, resolver outboundTextResolver, chat, sender types.JID, msgID string) (types.JID, string, error) {
+	if !sender.IsEmpty() || chat.Server == types.GroupServer || db == nil {
+		return sender, "", nil
+	}
+	if d, ok := db.(*store.DB); ok && d == nil {
+		return sender, "", nil
+	}
+	lookup := chat
+	if resolver != nil {
+		lookup = canonicalOutboundChat(ctx, resolver, chat)
+	}
+	msg, err := db.GetMessage(lookup.String(), msgID)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return types.JID{}, "", fmt.Errorf("look up reaction target: %w", err)
+		}
+		return sender, fmt.Sprintf("reaction target %s is not in the local store; reacted to it as your own message (pass --sender for someone else's)", msgID), nil
+	}
+	if msg.FromMe {
+		return sender, "", nil
+	}
+	return chat, "", nil
+}
+
+type reactionMessageGetter interface {
+	GetMessage(chatJID, msgID string) (store.Message, error)
 }
 
 func upsertSentReaction(ctx context.Context, db *store.DB, resolver outboundTextResolver, chat types.JID, sentID types.MessageID, targetID, emoji string, now time.Time) error {

@@ -1,6 +1,7 @@
 package wa
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -11,6 +12,9 @@ import (
 
 	"github.com/openclaw/wacli/internal/out"
 	signalLog "go.mau.fi/libsignal/logger"
+	"go.mau.fi/whatsmeow"
+	waBinary "go.mau.fi/whatsmeow/binary"
+	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
@@ -83,10 +87,12 @@ func safeLibsignalMessage(message string) string {
 }
 
 type whatsmeowLogger struct {
-	module string
-	min    int
-	w      io.Writer
-	mu     *sync.Mutex
+	module       string
+	min          int
+	w            io.Writer
+	mu           *sync.Mutex
+	onError      func(string, ...any)
+	onMessageAck func(string)
 }
 
 var _ waLog.Logger = (*whatsmeowLogger)(nil)
@@ -115,17 +121,35 @@ func newWhatsmeowLogger(module, minLevel string, w io.Writer) *whatsmeowLogger {
 	}
 }
 
-func (l *whatsmeowLogger) Errorf(msg string, args ...any) { l.outputf("ERROR", msg, args...) }
-func (l *whatsmeowLogger) Warnf(msg string, args ...any)  { l.outputf("WARN", msg, args...) }
-func (l *whatsmeowLogger) Infof(msg string, args ...any)  { l.outputf("INFO", msg, args...) }
-func (l *whatsmeowLogger) Debugf(msg string, args ...any) { l.outputf("DEBUG", msg, args...) }
+func (l *whatsmeowLogger) Errorf(msg string, args ...any) {
+	if l.onError != nil {
+		l.onError(msg, args...)
+	}
+	l.outputf("ERROR", msg, args...)
+}
+func (l *whatsmeowLogger) Warnf(msg string, args ...any) { l.outputf("WARN", msg, args...) }
+func (l *whatsmeowLogger) Infof(msg string, args ...any) { l.outputf("INFO", msg, args...) }
+func (l *whatsmeowLogger) Debugf(msg string, args ...any) {
+	// The pinned SDK emits no recovery-complete event. Its send logger
+	// sees the message ack after synchronous recovery finishes or is skipped.
+	if l.onMessageAck != nil && l.module == "Client/Send" && len(args) == 1 {
+		if n, ok := args[0].(*waBinary.Node); ok && n != nil && n.Tag == "ack" && n.Attrs["class"] == "message" {
+			if id, ok := n.Attrs["id"].(string); ok {
+				l.onMessageAck(id)
+			}
+		}
+	}
+	l.outputf("DEBUG", msg, args...)
+}
 
 func (l *whatsmeowLogger) Sub(module string) waLog.Logger {
 	return &whatsmeowLogger{
-		module: fmt.Sprintf("%s/%s", l.module, module),
-		min:    l.min,
-		w:      l.w,
-		mu:     l.mu,
+		module:       fmt.Sprintf("%s/%s", l.module, module),
+		min:          l.min,
+		w:            l.w,
+		mu:           l.mu,
+		onError:      l.onError,
+		onMessageAck: l.onMessageAck,
 	}
 }
 
@@ -137,4 +161,60 @@ func (l *whatsmeowLogger) outputf(level, msg string, args ...any) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	fmt.Fprintf(l.w, "%s [%s %s] %s\n", time.Now().Format("15:04:05.000"), l.module, level, fmt.Sprintf(msg, args...))
+}
+
+// The pinned SDK reports rejected phone codes as this missing key, without an
+// event. Ignore transient failures sharing the log template; never render details.
+func (c *Client) observePairCodeFailure(format string, args ...any) {
+	if format != "Failed to handle code pair notification: %s" {
+		return
+	}
+	if len(args) != 1 {
+		return
+	}
+	err, ok := args[0].(error)
+	var missing *whatsmeow.ElementMissingError
+	if !ok || !errors.As(err, &missing) || missing.Tag != "link_code_pairing_wrapped_primary_ephemeral_pub" {
+		return
+	}
+	c.mu.Lock()
+	failure := c.pairCodeFailure
+	c.mu.Unlock()
+	if failure != nil {
+		select {
+		case failure <- struct{}{}:
+		default:
+		}
+	}
+}
+
+type phoneRecoveryWait struct {
+	id    string
+	until time.Time
+}
+
+func (c *Client) observePhoneRecovery(evt any) {
+	switch v := evt.(type) {
+	case *events.Message, *events.Receipt, *events.OfflineSyncCompleted, *events.Disconnected, *events.Connected:
+		c.phoneRecovery.Store(nil)
+	case *events.UndecryptableMessage:
+		if v != nil && v.UnavailableType != events.UnavailableTypeViewOnce && v.UnavailableType != events.UnavailableTypeSenderDrop {
+			// Bound the idle hint by the SDK's peer request timeout even if a
+			// future version removes the log hook or a socket write fails.
+			c.phoneRecovery.Store(&phoneRecoveryWait{id: v.Info.ID, until: time.Now().Add(75 * time.Second)})
+		} else {
+			c.phoneRecovery.Store(nil)
+		}
+	}
+}
+
+func (c *Client) finishPhoneRecovery(id string) {
+	if p := c.phoneRecovery.Load(); p != nil && p.id == id {
+		c.phoneRecovery.CompareAndSwap(p, nil)
+	}
+}
+
+func (c *Client) PhoneRecoveryPending() bool {
+	p := c.phoneRecovery.Load()
+	return p != nil && time.Now().Before(p.until)
 }

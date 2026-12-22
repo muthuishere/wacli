@@ -36,10 +36,12 @@ type Group struct {
 }
 
 type GroupParticipant struct {
-	GroupJID  string    `json:"group_jid"`
-	UserJID   string    `json:"user_jid"`
-	Role      string    `json:"role"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Label          *string   `json:"label"`
+	LabelUpdatedAt *int64    `json:"label_updated_at"`
+	GroupJID       string    `json:"group_jid"`
+	UserJID        string    `json:"user_jid"`
+	Role           string    `json:"role"`
+	UpdatedAt      time.Time `json:"updated_at"`
 }
 
 type MediaDownloadInfo struct {
@@ -70,6 +72,10 @@ type Button struct {
 }
 
 type Message struct {
+	ParentMsgID     string             `json:",omitempty"`
+	AssociationType string             `json:",omitempty"`
+	Diagnostic      *MessageDiagnostic `json:"diagnostic,omitempty"`
+	MentionedJIDs   []string           `json:"mentioned_jids"`
 	rank            float64
 	ChatJID         string
 	ChatName        string
@@ -107,8 +113,10 @@ type Message struct {
 	// includes every message stored before receipts were kept.
 	DeliveredTo int
 	ReadBy      int
-	Snippet     string
-	rowID       int64
+	// Each recipient's own report, filled only by `messages show`.
+	Receipts []MessageReceipt `json:",omitempty"`
+	Snippet  string
+	rowID    int64
 
 	// Filled at read time from the quoted message in the store (not stored):
 	// who wrote it ("me" for the account) and what it says.
